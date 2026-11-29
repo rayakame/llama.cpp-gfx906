@@ -1204,6 +1204,66 @@ bool ggml_cuda_should_use_mmvf_tile_gate(const ggml_tensor * mm_a, const ggml_te
         x_a->ne[0] == x_b->ne[0] && x_a->ne[1] == x_b->ne[1] && x_a->nb[1] == x_b->nb[1];
 }
 
+// One row per block fills more CUs on small-row GDN gates at 1..4 columns.
+template <int C>
+static __global__ void __launch_bounds__(256, 4) mul_mat_vec_f32_gate_v4(
+        const float * __restrict__ x_a, const float * __restrict__ y, float * __restrict__ dst_a,
+        const mmvf_tile_gate_args gargs,
+        const int ncols4, const int nrows,
+        const int64_t stride_row4, const int64_t stride_col_y4, const int64_t stride_col_dst) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int warp = tid >> 6;
+
+    const bool part_b = (int) blockIdx.x >= nrows;
+    const int  row    = part_b ? (int) blockIdx.x - nrows : (int) blockIdx.x;
+    const float4 * x4 = (const float4 *) (part_b ? gargs.x_b : x_a) + (int64_t) row * stride_row4;
+    const float4 * y4 = (const float4 *) y;
+
+    float sum[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        sum[c] = 0.0f;
+    }
+
+    for (int k4 = tid; k4 < ncols4; k4 += 256) {
+        const float4 xv = x4[k4];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const float4 yv = y4[(int64_t) c * stride_col_y4 + k4];
+            sum[c] = fmaf(xv.x, yv.x, sum[c]);
+            sum[c] = fmaf(xv.y, yv.y, sum[c]);
+            sum[c] = fmaf(xv.z, yv.z, sum[c]);
+            sum[c] = fmaf(xv.w, yv.w, sum[c]);
+        }
+    }
+
+    __shared__ float s_red[4][C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const float ws = warp_reduce_sum<64>(sum[c]);
+        if (lane == 0) {
+            s_red[warp][c] = ws;
+        }
+    }
+    __syncthreads();
+
+    if (tid < C) {
+        const float s = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+        if (part_b) {
+            gargs.dst_b[(int64_t) tid * gargs.stride_col_dst_b + row] = 1.0f / (1.0f + expf(-s));
+        } else {
+            const float v = s + gargs.dt[row];
+            dst_a[(int64_t) tid * stride_col_dst + row] = ((v > 20.0f) ? v : log1pf(expf(v))) * gargs.a[row];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x_a, y, dst_a, gargs, ncols4, nrows, stride_row4, stride_col_y4, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(GCN)
+}
+
 void ggml_cuda_mul_mat_vec_f_tile_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_a, const ggml_tensor * mm_b,
         const ggml_tensor * dt, const ggml_tensor * a, ggml_tensor * dst_a, ggml_tensor * dst_b) {
     const ggml_tensor * x_a = mm_a->src[0];
@@ -1229,9 +1289,37 @@ void ggml_cuda_mul_mat_vec_f_tile_gate(ggml_backend_cuda_context & ctx, const gg
 
     const int64_t stride_row   = x_a->nb[1] / sizeof(float);
     const int64_t stride_col_y = y->nb[1]   / sizeof(float);
+    cudaStream_t stream = ctx.stream();
+
+#if defined(GGML_USE_HIP)
+    static const bool gate_opt = mmvf_tile_env_int("GGML_F32_GATE_OPT", 1) != 0;
+    const bool align16 = ncols % 4 == 0 && stride_row % 4 == 0 && stride_col_y % 4 == 0 &&
+        ((uintptr_t) x_d & 15) == 0 && ((uintptr_t) gargs.x_b & 15) == 0 && ((uintptr_t) y_d & 15) == 0;
+    if (gate_opt && align16 && ncols_dst >= 1 && ncols_dst <= 4 &&
+            GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[ctx.device].cc)) {
+        const dim3 grid((uint32_t) (2 * nrows), 1, 1);
+        switch (ncols_dst) {
+            case 1:
+                mul_mat_vec_f32_gate_v4<1><<<grid, 256, 0, stream>>>(
+                    x_d, y_d, dst_d, gargs, (int) (ncols / 4), (int) nrows, stride_row / 4, stride_col_y / 4, nrows);
+                return;
+            case 2:
+                mul_mat_vec_f32_gate_v4<2><<<grid, 256, 0, stream>>>(
+                    x_d, y_d, dst_d, gargs, (int) (ncols / 4), (int) nrows, stride_row / 4, stride_col_y / 4, nrows);
+                return;
+            case 3:
+                mul_mat_vec_f32_gate_v4<3><<<grid, 256, 0, stream>>>(
+                    x_d, y_d, dst_d, gargs, (int) (ncols / 4), (int) nrows, stride_row / 4, stride_col_y / 4, nrows);
+                return;
+            default:
+                mul_mat_vec_f32_gate_v4<4><<<grid, 256, 0, stream>>>(
+                    x_d, y_d, dst_d, gargs, (int) (ncols / 4), (int) nrows, stride_row / 4, stride_col_y / 4, nrows);
+                return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const mmvf_tile_config cfg = mmvf_tile_get_config(ncols_dst);
-    cudaStream_t stream = ctx.stream();
 
 #define X(r_, c_, bs_) \
     if (cfg.rows == r_ && cfg.cols == c_ && cfg.block_size == bs_) { \
