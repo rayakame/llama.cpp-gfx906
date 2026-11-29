@@ -766,6 +766,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
             }
         }
+#if defined(GGML_USE_HIP)
+        if (rms_norm_mb_slots[i] != nullptr) {
+            CUDA_CHECK(cudaFree(rms_norm_mb_slots[i]));
+        }
+#endif
     }
 }
 
