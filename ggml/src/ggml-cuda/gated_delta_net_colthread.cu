@@ -27,14 +27,26 @@ static __device__ __forceinline__ float gdn_xor(const float x) {
         return __int_as_float(gdn_dpp<0xB1, 0xF>(v, v)); // quad_perm [1,0,3,2]
     }
 }
+
+template <int CTRL>
+static __device__ __forceinline__ float gdn_dpp_add(const float x) {
+    return x + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), CTRL, 0xF, 0xF, true));
+}
 #endif
 
 // Sum over aligned groups of W <= 16 lanes, widening pairing first (xor 1, then 2, 4, ...): the
 // same levels of the chunked kernel's warp reduction, applied to the lane-group partials.
-template <int W>
+template <int W, bool OPT = true>
 static __device__ __forceinline__ float gdn_group_sum(float x) {
 #if defined(GGML_USE_HIP) && !defined(GGML_GDN_NO_DPP)
     static_assert(W == 1 || W == 2 || W == 4 || W == 8 || W == 16, "group width");
+    if constexpr (OPT) {
+        if constexpr (W >= 2)  { x = gdn_dpp_add<0xB1>(x); }  // quad_perm [1,0,3,2]
+        if constexpr (W >= 4)  { x = gdn_dpp_add<0x4E>(x); }  // quad_perm [2,3,0,1]
+        if constexpr (W >= 8)  { x = gdn_dpp_add<0x141>(x); } // row_half_mirror
+        if constexpr (W >= 16) { x = gdn_dpp_add<0x128>(x); } // row_ror:8
+        return x;
+    }
     if constexpr (W >= 2)  { x += gdn_xor<1>(x); }
     if constexpr (W >= 4)  { x += gdn_xor<2>(x); }
     if constexpr (W >= 8)  { x += gdn_xor<4>(x); }
@@ -47,6 +59,12 @@ static __device__ __forceinline__ float gdn_group_sum(float x) {
     }
     return x;
 #endif
+}
+
+template <int S_v, int LPC, bool OPT>
+static __device__ __forceinline__ int gdn_slot(const int sub, const int h, const int j) {
+    constexpr int B4 = S_v / (8 * LPC), HI4 = S_v / 8;
+    return OPT ? h * HI4 + j * LPC + sub : h * HI4 + sub * B4 + j;
 }
 
 // Canonical widening pairwise tree over N partial sums (in place): the chunked kernel's warp
@@ -68,7 +86,7 @@ static __device__ __forceinline__ float gdn_pairwise_sum(float (&p)[N]) {
 // the same order, then the in-lane widening tree, then the lane-group widening tree - bit-identical
 // arithmetic per column. k, q, g and beta are shared by all columns of a head, so the block stages
 // them in shared memory GDN_CT_TT tokens at a time; a block covers COLS columns (COLS*LPC threads).
-template <int S_v, bool keep_rs_t, int LPC, int COLS = GDN_CT_COLS, bool KDA = false>
+template <int S_v, bool keep_rs_t, int LPC, int COLS = GDN_CT_COLS, bool KDA = false, bool qk_l2 = false, bool OPT = true>
 __global__ void __launch_bounds__(COLS * LPC, 1)
 gated_delta_net_colthread(const float * q, const float * k, const float * v, const float * g, const float * beta,
                           const float * curr_state, float * dst, float * state,
@@ -76,7 +94,9 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
                           int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
                           int64_t sb1, int64_t sb2, int64_t sb3,
                           const uint3 neqk1_magic, const uint3 rq3_magic,
-                          float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, const bool cols_first) {
+                          float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, const bool cols_first,
+                          const float q_eps = 0.0f, const float q_scale = 1.0f,
+                          const float k_eps = 0.0f, const float k_scale = 1.0f) {
     constexpr int R       = S_v / LPC;           // state rows per lane
     constexpr int B        = R / 2;               // chunked-kernel leaf pairs per lane
     constexpr int B4       = B / 4;               // leaf float4s per row half
@@ -126,11 +146,32 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
         for (int idx = threadIdx.x; idx < nt * (S_v / 4); idx += NT) {
             const int tt = idx / (S_v / 4);
             const int i4 = idx % (S_v / 4);
-            sk [tt][i4] = *(const float4 *) (k_base + (t0 + tt) * sq2 + 4 * i4);
-            sqs[tt][i4] = *(const float4 *) (q_base + (t0 + tt) * sq2 + 4 * i4);
+            float4 kv4 = *(const float4 *) (k_base + (t0 + tt) * sq2 + 4 * i4);
+            float4 qv4 = *(const float4 *) (q_base + (t0 + tt) * sq2 + 4 * i4);
+            if constexpr (qk_l2) {
+                static_assert(S_v == 128 && (NT % 32) == 0, "qk_l2 requires S_v == 128 and 32-lane aligned NT");
+                float k_ss = kv4.x*kv4.x + kv4.y*kv4.y + kv4.z*kv4.z + kv4.w*kv4.w;
+                float q_ss = qv4.x*qv4.x + qv4.y*qv4.y + qv4.z*qv4.z + qv4.w*qv4.w;
+                k_ss = gdn_group_sum<16, OPT>(k_ss);
+                q_ss = gdn_group_sum<16, OPT>(q_ss);
+#if defined(GGML_USE_HIP)
+                k_ss += __shfl_xor(k_ss, 16, 64);
+                q_ss += __shfl_xor(q_ss, 16, 64);
+#else
+                k_ss += __shfl_xor_sync(0xffffffff, k_ss, 16, 32);
+                q_ss += __shfl_xor_sync(0xffffffff, q_ss, 16, 32);
+#endif
+                const float ks = rsqrtf(k_ss * (1.0f / 128.0f) + k_eps) * k_scale;
+                const float qs = rsqrtf(q_ss * (1.0f / 128.0f) + q_eps) * q_scale;
+                kv4.x *= ks; kv4.y *= ks; kv4.z *= ks; kv4.w *= ks;
+                qv4.x *= qs; qv4.y *= qs; qv4.z *= qs; qv4.w *= qs;
+            }
+            const int dst_slot = OPT ? ((i4 / HI4) * HI4 + ((i4 % HI4) % B4) * LPC + ((i4 % HI4) / B4)) : i4;
+            sk [tt][dst_slot] = kv4;
+            sqs[tt][dst_slot] = qv4;
             if constexpr (KDA) {
                 const float4 gg = *(const float4 *) (g_base + (t0 + tt) * sb2 * S_v + 4 * i4);
-                sge[tt][i4] = make_float4(expf(gg.x), expf(gg.y), expf(gg.z), expf(gg.w));
+                sge[tt][dst_slot] = make_float4(expf(gg.x), expf(gg.y), expf(gg.z), expf(gg.w));
             }
         }
         for (int tt = threadIdx.x; tt < nt; tt += NT) {
@@ -155,7 +196,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
 
             // previous token's attn group sum: dead until the store below, so the kv
             // leaf's LDS reads and muls that follow fill its DPP shadow
-            const float attn = gdn_group_sum<LPC>(attn_lane);
+            const float attn = gdn_group_sum<LPC, OPT>(attn_lane);
 
             // kv = sum_i S[i][col] * k[i]: one chunked-kernel leaf pair per b (row b, then row b + S_v/2).
             // The intrinsics pin the FMA contraction to the chunked kernel's emitted ops, so the
@@ -163,11 +204,11 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
             float p[B];
 #pragma unroll
             for (int j = 0; j < B4; ++j) {
-                const float4 klo = sk[tt][sub * B4 + j];
-                const float4 khi = sk[tt][sub * B4 + HI4 + j];
+                const float4 klo = sk[tt][gdn_slot<S_v, LPC, OPT>(sub, 0, j)];
+                const float4 khi = sk[tt][gdn_slot<S_v, LPC, OPT>(sub, 1, j)];
                 if constexpr (KDA) {
-                    const float4 glo = sge[tt][sub * B4 + j];
-                    const float4 ghi = sge[tt][sub * B4 + HI4 + j];
+                    const float4 glo = sge[tt][gdn_slot<S_v, LPC, OPT>(sub, 0, j)];
+                    const float4 ghi = sge[tt][gdn_slot<S_v, LPC, OPT>(sub, 1, j)];
                     const float es0 = __fmul_rn(glo.x, s[4*j + 0]);
                     const float es1 = __fmul_rn(glo.y, s[4*j + 1]);
                     const float es2 = __fmul_rn(glo.z, s[4*j + 2]);
@@ -195,7 +236,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
                 attn_data[(t - 1) * S_v * H + col] = attn * scale;
             }
 
-            const float kv = gdn_group_sum<LPC>(gdn_pairwise_sum(p));
+            const float kv = gdn_group_sum<LPC, OPT>(gdn_pairwise_sum(p));
             // delta = (v - g * kv) * beta, fused the way the chunked kernel compiled it
             const float dm    = KDA ? __fsub_rn(vcol, kv) : __fmaf_rn(-sg[tt], kv, vcol);
             const float delta = __fmul_rn(dm, sb[tt]);
@@ -204,14 +245,14 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
             float a[B];
 #pragma unroll
             for (int j = 0; j < B4; ++j) {
-                const float4 klo = sk[tt][sub * B4 + j];
-                const float4 khi = sk[tt][sub * B4 + HI4 + j];
-                const float4 qlo = sqs[tt][sub * B4 + j];
-                const float4 qhi = sqs[tt][sub * B4 + HI4 + j];
+                const float4 klo = sk[tt][gdn_slot<S_v, LPC, OPT>(sub, 0, j)];
+                const float4 khi = sk[tt][gdn_slot<S_v, LPC, OPT>(sub, 1, j)];
+                const float4 qlo = sqs[tt][gdn_slot<S_v, LPC, OPT>(sub, 0, j)];
+                const float4 qhi = sqs[tt][gdn_slot<S_v, LPC, OPT>(sub, 1, j)];
                 float gs0, gs1, gs2, gs3, gsB0, gsB1, gsB2, gsB3;
                 if constexpr (KDA) {
-                    const float4 glo = sge[tt][sub * B4 + j];
-                    const float4 ghi = sge[tt][sub * B4 + HI4 + j];
+                    const float4 glo = sge[tt][gdn_slot<S_v, LPC, OPT>(sub, 0, j)];
+                    const float4 ghi = sge[tt][gdn_slot<S_v, LPC, OPT>(sub, 1, j)];
                     gs0 = __fmul_rn(glo.x, s[4*j + 0]);
                     gs1 = __fmul_rn(glo.y, s[4*j + 1]);
                     gs2 = __fmul_rn(glo.z, s[4*j + 2]);
@@ -263,7 +304,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
         }
 
         // last token of the tile: no next leaf to pipeline with
-        const float attn = gdn_group_sum<LPC>(attn_lane);
+        const float attn = gdn_group_sum<LPC, OPT>(attn_lane);
         if (sub == 0) {
             attn_data[(t0 + nt - 1) * S_v * H + col] = attn * scale;
         }
@@ -285,7 +326,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
 // and the k/q chunks straight into registers, all issued before the first use, with no LDS and no
 // barriers. Same lane mapping and the same arithmetic in the same order as
 // gated_delta_net_colthread<128, keep_rs_t, 16>, so bit-identical.
-template <bool keep_rs_t, int COLS, bool KDA = false>
+template <bool keep_rs_t, int COLS, bool KDA = false, bool qk_l2 = false, bool OPT = true>
 __global__ void __launch_bounds__(COLS * 16, 1)
 gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
                        const float * __restrict__ g, const float * __restrict__ beta,
@@ -293,7 +334,9 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
                        int64_t H, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
                        int64_t sb1, int64_t sb2, int64_t sb3,
                        const uint3 neqk1_magic, const uint3 rq3_magic,
-                       float scale, int64_t state_slot_stride, int K, const int32_t * s_rows) {
+                       float scale, int64_t state_slot_stride, int K, const int32_t * s_rows,
+                       const float q_eps = 0.0f, const float q_scale = 1.0f,
+                       const float k_eps = 0.0f, const float k_scale = 1.0f) {
     constexpr int S_v = 128, LPC = 16, R = S_v / LPC;
     constexpr int B = R / 2, B4 = B / 4, HI4 = S_v / 8;
     const uint32_t h_idx    = blockIdx.x;
@@ -340,6 +383,21 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
     gl   = KDA ? 0.0f : g_base[0];
     bt   = b_base[0];
 
+    if constexpr (qk_l2) {
+        float k_ss = klo[0].x*klo[0].x + klo[0].y*klo[0].y + klo[0].z*klo[0].z + klo[0].w*klo[0].w
+                   + khi[0].x*khi[0].x + khi[0].y*khi[0].y + khi[0].z*khi[0].z + khi[0].w*khi[0].w;
+        float q_ss = qlo[0].x*qlo[0].x + qlo[0].y*qlo[0].y + qlo[0].z*qlo[0].z + qlo[0].w*qlo[0].w
+                   + qhi[0].x*qhi[0].x + qhi[0].y*qhi[0].y + qhi[0].z*qhi[0].z + qhi[0].w*qhi[0].w;
+        k_ss = gdn_group_sum<LPC, OPT>(k_ss);
+        q_ss = gdn_group_sum<LPC, OPT>(q_ss);
+        const float ks = rsqrtf(k_ss * (1.0f / 128.0f) + k_eps) * k_scale;
+        const float qs = rsqrtf(q_ss * (1.0f / 128.0f) + q_eps) * q_scale;
+        klo[0].x *= ks; klo[0].y *= ks; klo[0].z *= ks; klo[0].w *= ks;
+        khi[0].x *= ks; khi[0].y *= ks; khi[0].z *= ks; khi[0].w *= ks;
+        qlo[0].x *= qs; qlo[0].y *= qs; qlo[0].z *= qs; qlo[0].w *= qs;
+        qhi[0].x *= qs; qhi[0].y *= qs; qhi[0].z *= qs; qhi[0].w *= qs;
+    }
+
     // kv = sum_i S[i][col] * k[i]: one chunked-kernel leaf pair per b (row b, then row b + S_v/2)
     float p[B];
 #pragma unroll
@@ -372,7 +430,7 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
             p[4*j + 3] = __fmaf_rn(s[B + 4*j + 3], khi[j].w, p[4*j + 3]);
         }
     }
-    const float kv = gdn_group_sum<LPC>(gdn_pairwise_sum(p));
+    const float kv = gdn_group_sum<LPC, OPT>(gdn_pairwise_sum(p));
     // delta = (v - g * kv) * beta, fused the way the chunked kernel compiled it
     const float gv    = KDA ? 1.0f : expf(gl);
     const float dm    = KDA ? __fsub_rn(vcol, kv) : __fmaf_rn(-gv, kv, vcol);
@@ -419,7 +477,7 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
         a[4*j + 2] = __fmaf_rn(s[B + 4*j + 2], qhi[j].z, a[4*j + 2]);
         a[4*j + 3] = __fmaf_rn(s[B + 4*j + 3], qhi[j].w, a[4*j + 3]);
     }
-    const float attn = gdn_group_sum<LPC>(gdn_pairwise_sum(a));
+    const float attn = gdn_group_sum<LPC, OPT>(gdn_pairwise_sum(a));
 
     if (sub == 0) {
         attn_data[col] = attn * scale;
@@ -466,37 +524,46 @@ static bool gdn_ct_supported(const gdn_ct_shape sh) {
     }
 }
 
-template <bool KDA, bool keep_rs_t, int LPC, int COLS, typename... Args>
-static void gdn_ct_launch(const int64_t H, const int64_t n_seqs, cudaStream_t stream, Args... args) {
+template <bool KDA, bool keep_rs_t, int LPC, int COLS, bool qk_l2 = false, typename... Args>
+static void gdn_ct_launch(const int64_t H, const int64_t n_seqs, cudaStream_t stream,
+                          const float q_eps, const float q_scale, const float k_eps, const float k_scale, Args... args) {
     // Head-first order makes the resident blocks store the same column range of each head, 64 KB apart (4 sequences x 4 tokens with snapshots: 141 -> 80 us)
     static const bool cols_first = [] { const char * e = getenv("GGML_GDN_COLS_FIRST"); return !e || atoi(e) != 0; }();
+    static const bool dpp_stage  = [] { const char * e = getenv("GGML_GDN_DPP_STAGE"); return !e || atoi(e) != 0; }();
     const dim3 grid = cols_first ? dim3(128 / COLS, H, n_seqs) : dim3(H, n_seqs, 128 / COLS);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, LPC * COLS, 0, stream);
-    ggml_cuda_kernel_launch(gated_delta_net_colthread<128, keep_rs_t, LPC, COLS, KDA>, lp, args..., cols_first);
+    if (dpp_stage) {
+        ggml_cuda_kernel_launch(gated_delta_net_colthread<128, keep_rs_t, LPC, COLS, KDA, qk_l2, true>, lp,
+                                args..., cols_first, q_eps, q_scale, k_eps, k_scale);
+    } else {
+        ggml_cuda_kernel_launch(gated_delta_net_colthread<128, keep_rs_t, LPC, COLS, KDA, qk_l2, false>, lp,
+                                args..., cols_first, q_eps, q_scale, k_eps, k_scale);
+    }
 }
 
-template <bool KDA, bool keep_rs_t, typename... Args>
-static bool gdn_ct_dispatch(const gdn_ct_shape sh, const int64_t H, const int64_t n_seqs, cudaStream_t stream, Args... args) {
+template <bool KDA, bool keep_rs_t, bool qk_l2 = false, typename... Args>
+static bool gdn_ct_dispatch(const gdn_ct_shape sh, const int64_t H, const int64_t n_seqs, cudaStream_t stream,
+                            const float q_eps, const float q_scale, const float k_eps, const float k_scale, Args... args) {
     // KDA keeps 32 columns per block, only the lane count follows the table
     if constexpr (!KDA) {
         switch (sh.lpc * 100 + sh.cols) {
-            case  264: gdn_ct_launch<KDA, keep_rs_t,  2, 64>(H, n_seqs, stream, args...); return true;
-            case  416: gdn_ct_launch<KDA, keep_rs_t,  4, 16>(H, n_seqs, stream, args...); return true;
-            case  464: gdn_ct_launch<KDA, keep_rs_t,  4, 64>(H, n_seqs, stream, args...); return true;
-            case  808: gdn_ct_launch<KDA, keep_rs_t,  8,  8>(H, n_seqs, stream, args...); return true;
-            case  816: gdn_ct_launch<KDA, keep_rs_t,  8, 16>(H, n_seqs, stream, args...); return true;
-            case  864: gdn_ct_launch<KDA, keep_rs_t,  8, 64>(H, n_seqs, stream, args...); return true;
-            case 1608: gdn_ct_launch<KDA, keep_rs_t, 16,  8>(H, n_seqs, stream, args...); return true;
-            case 1616: gdn_ct_launch<KDA, keep_rs_t, 16, 16>(H, n_seqs, stream, args...); return true;
-            case 1664: gdn_ct_launch<KDA, keep_rs_t, 16, 64>(H, n_seqs, stream, args...); return true;
+            case  264: gdn_ct_launch<KDA, keep_rs_t,  2, 64, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case  416: gdn_ct_launch<KDA, keep_rs_t,  4, 16, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case  464: gdn_ct_launch<KDA, keep_rs_t,  4, 64, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case  808: gdn_ct_launch<KDA, keep_rs_t,  8,  8, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case  816: gdn_ct_launch<KDA, keep_rs_t,  8, 16, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case  864: gdn_ct_launch<KDA, keep_rs_t,  8, 64, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case 1608: gdn_ct_launch<KDA, keep_rs_t, 16,  8, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case 1616: gdn_ct_launch<KDA, keep_rs_t, 16, 16, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+            case 1664: gdn_ct_launch<KDA, keep_rs_t, 16, 64, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
             default: break;
         }
     }
     switch (sh.lpc) {
-        case  2: gdn_ct_launch<KDA, keep_rs_t,  2, 32>(H, n_seqs, stream, args...); return true;
-        case  4: gdn_ct_launch<KDA, keep_rs_t,  4, 32>(H, n_seqs, stream, args...); return true;
-        case  8: gdn_ct_launch<KDA, keep_rs_t,  8, 32>(H, n_seqs, stream, args...); return true;
-        case 16: gdn_ct_launch<KDA, keep_rs_t, 16, 32>(H, n_seqs, stream, args...); return true;
+        case  2: gdn_ct_launch<KDA, keep_rs_t,  2, 32, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+        case  4: gdn_ct_launch<KDA, keep_rs_t,  4, 32, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+        case  8: gdn_ct_launch<KDA, keep_rs_t,  8, 32, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
+        case 16: gdn_ct_launch<KDA, keep_rs_t, 16, 32, qk_l2>(H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale, args...); return true;
         default: return false;
     }
 }
@@ -542,6 +609,12 @@ static gdn_ct_shape gdn_ct_pick(const int64_t n_tokens) {
     return sh;
 }
 
+bool ggml_cuda_gdn_colthread_enabled() {
+    // GGML_GDN_NO_COLTHREAD=1 keeps gated_delta_net_cuda / the chunked kernel
+    static const bool no_colthread = [] { const char * e = getenv("GGML_GDN_NO_COLTHREAD"); return e && atoi(e) != 0; }();
+    return !no_colthread && ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64;
+}
+
 template <bool KDA, bool keep_rs_t>
 bool launch_gated_delta_net_colthread(
         const float * q_d, const float * k_d, const float * v_d,
@@ -552,16 +625,13 @@ bool launch_gated_delta_net_colthread(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream) {
-    // GGML_GDN_NO_COLTHREAD=1 keeps gated_delta_net_cuda / the chunked kernel
-    static const bool no_colthread = [] { const char * e = getenv("GGML_GDN_NO_COLTHREAD"); return e && atoi(e) != 0; }();
-    if (no_colthread || S_v != 128 || (sq2 % 4) != 0 ||
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps, float q_scale, float k_eps, float k_scale) {
+    const bool do_qk_l2 = q_eps >= 0.0f;
+    if (!ggml_cuda_gdn_colthread_enabled() || S_v != 128 || (sq2 % 4) != 0 ||
+            (do_qk_l2 && (KDA || (sq1 % 4) != 0 || (sq3 % 4) != 0)) ||
             ((uintptr_t) q_d) % 16 != 0 || ((uintptr_t) k_d) % 16 != 0 || ((uintptr_t) s_d) % 16 != 0 ||
             (KDA && ((uintptr_t) g_d) % 16 != 0)) {
-        return false;
-    }
-    // the leaf mapping reproduces the chunked kernel's warp-64 reduction
-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 64) {
         return false;
     }
 
@@ -569,20 +639,56 @@ bool launch_gated_delta_net_colthread(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     // single-token decode only (gfx906: 35.7 -> 16 us against the generic kernel); GGML_GDN_DECODE=0 disables
-    static const bool decode = [] { const char * e = getenv("GGML_GDN_DECODE"); return !e || atoi(e) != 0; }();
+    static const bool decode    = [] { const char * e = getenv("GGML_GDN_DECODE"); return !e || atoi(e) != 0; }();
+    static const bool dpp_stage = [] { const char * e = getenv("GGML_GDN_DPP_STAGE"); return !e || atoi(e) != 0; }();
     if (n_tokens == 1 && decode) {
         constexpr int C = 32;
         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(H, n_seqs, 128 / C), C * 16, 0, stream);
-        ggml_cuda_kernel_launch(gated_delta_net_decode<keep_rs_t, C, KDA>, lp,
-            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3,
-            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows);
+        if constexpr (!KDA) {
+            if (do_qk_l2) {
+                if (dpp_stage) {
+                    ggml_cuda_kernel_launch(gated_delta_net_decode<keep_rs_t, C, false, true, true>, lp,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows,
+                        q_eps, q_scale, k_eps, k_scale);
+                } else {
+                    ggml_cuda_kernel_launch(gated_delta_net_decode<keep_rs_t, C, false, true, false>, lp,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows,
+                        q_eps, q_scale, k_eps, k_scale);
+                }
+                return true;
+            }
+        }
+        if (dpp_stage) {
+            ggml_cuda_kernel_launch(gated_delta_net_decode<keep_rs_t, C, KDA, false, true>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows,
+                0.0f, 1.0f, 0.0f, 1.0f);
+        } else {
+            ggml_cuda_kernel_launch(gated_delta_net_decode<keep_rs_t, C, KDA, false, false>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows,
+                0.0f, 1.0f, 0.0f, 1.0f);
+        }
         return true;
     }
 
     const gdn_ct_shape sh = gdn_ct_pick(n_tokens);
-    if (!gdn_ct_dispatch<KDA, keep_rs_t>(sh, H, n_seqs, stream,
+    bool ok = false;
+    if constexpr (!KDA) {
+        if (do_qk_l2) {
+            ok = gdn_ct_dispatch<false, keep_rs_t, true>(sh, H, n_seqs, stream, q_eps, q_scale, k_eps, k_scale,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows);
+        }
+    }
+    if (!do_qk_l2) {
+        ok = gdn_ct_dispatch<KDA, keep_rs_t, false>(sh, H, n_seqs, stream, 0.0f, 1.0f, 0.0f, 1.0f,
             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows)) {
+            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_rows);
+    }
+    if (!ok) {
         GGML_ABORT("gated_delta_net_colthread: no instance for %d lanes x %d columns", sh.lpc, sh.cols);
     }
     return true;
@@ -598,7 +704,8 @@ template bool launch_gated_delta_net_colthread<true, false>(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream);
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps, float q_scale, float k_eps, float k_scale);
 template bool launch_gated_delta_net_colthread<false, false>(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -608,7 +715,8 @@ template bool launch_gated_delta_net_colthread<false, false>(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream);
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps, float q_scale, float k_eps, float k_scale);
 template bool launch_gated_delta_net_colthread<true, true>(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -618,7 +726,8 @@ template bool launch_gated_delta_net_colthread<true, true>(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream);
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps, float q_scale, float k_eps, float k_scale);
 template bool launch_gated_delta_net_colthread<false, true>(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -628,4 +737,5 @@ template bool launch_gated_delta_net_colthread<false, true>(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream);
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps, float q_scale, float k_eps, float k_scale);

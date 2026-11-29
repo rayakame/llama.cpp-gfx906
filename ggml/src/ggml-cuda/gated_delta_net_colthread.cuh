@@ -3,6 +3,8 @@
 #include "ggml.h"
 
 // Definition is in gated_delta_net_colthread.cu
+bool ggml_cuda_gdn_colthread_enabled();
+
 template <bool KDA, bool keep_rs_t>
 bool launch_gated_delta_net_colthread(
         const float * q_d, const float * k_d, const float * v_d,
@@ -13,4 +15,5 @@ bool launch_gated_delta_net_colthread(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream);
+        float scale, int64_t state_slot_stride, int K, const int32_t * s_rows, cudaStream_t stream,
+        float q_eps = -1.0f, float q_scale = 1.0f, float k_eps = -1.0f, float k_scale = 1.0f);

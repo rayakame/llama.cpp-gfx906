@@ -14,6 +14,11 @@ bool ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 bool ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm, ggml_tensor * mul_tensor,
                                      void * q8 = nullptr, int q8_layout = 0, int64_t q8_ne0 = 0, int64_t q8_ne1 = 0);
 
+// rms_norm -> mul(w) -> mul(silu(z)) in one kernel for 128-element heads (q8 as above)
+bool ggml_cuda_op_rms_norm_mul_silu_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_w,
+                                          ggml_tensor * silu, ggml_tensor * mul_gate,
+                                          void * q8 = nullptr, int q8_layout = 0, int64_t q8_ne0 = 0, int64_t q8_ne1 = 0);
+
 void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor);
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "mmq.cuh"
+#include "unary.cuh"
 #include <cstdint>
 #include <cstdlib>
 
@@ -1083,6 +1084,151 @@ bool ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
         blocks_num, a, dst_d, ne00, ne02, ne03, a->nb[1] / ts, a->nb[2] / ts, a->nb[3] / ts, eps,
         mul_src, mul_s01, mul_s02, mul_s03, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
         nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream, 1.0f, nullptr, b, resid, mb_slots);
+    return false;
+}
+
+template <int rows_per_blk, int q8_mode>
+static __global__ void rms_norm_mul_silu_128_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ z,
+        float * __restrict__ dst,
+        const int64_t total_rows,
+        const float eps,
+        void * __restrict__ q8,
+        const uint3 q8_nheads_packed,
+        const int64_t q8_ntok) {
+    ggml_cuda_pdl_lc();
+    const int lane       = threadIdx.x & 31;
+    const int row_in_blk = threadIdx.x >> 5;
+    const int64_t row    = (int64_t) blockIdx.x * rows_per_blk + row_in_blk;
+    if (row >= total_rows) {
+        return;
+    }
+
+    const int64_t off4 = row * 32 + lane;
+    ggml_cuda_pdl_sync();
+    const float4 xv = ((const float4 *) x)[off4];
+    const float4 wv = ((const float4 *) w)[lane];
+    const float4 zv = ((const float4 *) z)[off4];
+
+    float ss = xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+    ss = warp_reduce_sum<32>(ss);
+    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    float4 r;
+    r.x = (inv_rms * xv.x) * wv.x * ggml_cuda_op_silu_single(zv.x);
+    r.y = (inv_rms * xv.y) * wv.y * ggml_cuda_op_silu_single(zv.y);
+    r.z = (inv_rms * xv.z) * wv.z * ggml_cuda_op_silu_single(zv.z);
+    r.w = (inv_rms * xv.w) * wv.w * ggml_cuda_op_silu_single(zv.w);
+
+    ((float4 *) dst)[off4] = r;
+
+    if constexpr (q8_mode != 0) {
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = warp_reduce_max<QK8_1 / 4>(amax);
+        const float d = amax / 127.0f;
+        char4 q;
+        if constexpr (q8_mode == 1) {
+            q.x = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+            q.y = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+            q.z = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+            q.w = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+            const int sum = warp_reduce_sum<QK8_1 / 4>((int) q.x + (int) q.y + (int) q.z + (int) q.w);
+            block_q8_1 * yb = (block_q8_1 *) q8 + row * (128 / QK8_1) + lane / (QK8_1 / 4);
+            ((char4 *) yb->qs)[lane % (QK8_1 / 4)] = q;
+            if ((lane % (QK8_1 / 4)) == 0) {
+                yb->ds = make_half2(d, d * sum);
+            }
+        } else {
+            const float inv_d = amax == 0.0f ? 0.0f : 127.0f / amax;
+            q.x = (int8_t) roundf(r.x * inv_d);
+            q.y = (int8_t) roundf(r.y * inv_d);
+            q.z = (int8_t) roundf(r.z * inv_d);
+            q.w = (int8_t) roundf(r.w * inv_d);
+            const uint32_t tok     = fastdiv((uint32_t) row, q8_nheads_packed);
+            const uint32_t k_block = (uint32_t) row - tok * q8_nheads_packed.z;
+            block_q8_1_mmq * yb    = (block_q8_1_mmq *) q8 + (int64_t) k_block * q8_ntok + tok;
+            ((char4 *) yb->qs)[lane] = q;
+            if constexpr (q8_mode == 2) {
+                if ((lane & 7) == 0) {
+                    yb->d4[lane >> 3] = d;
+                }
+            } else {
+                const int sum = warp_reduce_sum<QK8_1 / 4>((int) q.x + (int) q.y + (int) q.z + (int) q.w);
+                if ((lane & 7) == 0) {
+                    yb->ds4[lane >> 3] = make_half2(d, d * sum);
+                }
+            }
+        }
+    }
+    GGML_UNUSED_VARS(q8_nheads_packed, q8_ntok);
+}
+
+bool ggml_cuda_op_rms_norm_mul_silu_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_w,
+                                          ggml_tensor * silu, ggml_tensor * mul_gate,
+                                          void * q8, int q8_layout, int64_t q8_ne0, int64_t q8_ne1) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul_w->src[0] == rms_norm ? mul_w->src[1] : mul_w->src[0];
+    const ggml_tensor * z = silu->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    GGML_ASSERT(x->ne[0] == 128 && w->ne[0] == 128 && ggml_nrows(w) == 1);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(w) && ggml_is_contiguous(z) && ggml_is_contiguous(mul_gate));
+
+    const int64_t total_rows = ggml_nrows(x);
+    const float * x_d        = (const float *) x->data;
+    const float * w_d        = (const float *) w->data;
+    const float * z_d        = (const float *) z->data;
+    float *       dst_d      = (float *) mul_gate->data;
+    cudaStream_t  stream     = ctx.stream();
+
+    int   mode = 0;
+    uint3 nheads_packed = make_uint3(0, 0, 1);
+    if (q8 != nullptr) {
+        if (q8_layout == 0) {
+            mode = 1;
+        } else if (q8_ne0 > 0 && q8_ne1 > 0 && q8_ne0 % QK8_1_MMQ == 0 &&
+                   (q8_ne0 / QK8_1_MMQ) * q8_ne1 == total_rows && total_rows <= INT32_MAX) {
+            if (q8_layout == 1 + MMQ_Q8_1_DS_LAYOUT_D4) {
+                mode = 2;
+                nheads_packed = init_fastdiv_values((uint32_t) (q8_ne0 / QK8_1_MMQ));
+            } else if (q8_layout == 1 + MMQ_Q8_1_DS_LAYOUT_DS4) {
+                mode = 3;
+                nheads_packed = init_fastdiv_values((uint32_t) (q8_ne0 / QK8_1_MMQ));
+            }
+        }
+    }
+
+    auto launch = [&](auto mode_tag) {
+        constexpr int M = decltype(mode_tag)::value;
+        if (total_rows < 120) {
+            const ggml_cuda_kernel_launch_params lp((dim3) total_rows, 32, 0, stream);
+            ggml_cuda_kernel_launch(rms_norm_mul_silu_128_f32<1, M>, lp, x_d, w_d, z_d, dst_d, total_rows, eps, q8, nheads_packed, q8_ne1);
+        } else if (total_rows < 960) {
+            const ggml_cuda_kernel_launch_params lp((dim3) ((total_rows + 1) / 2), 64, 0, stream);
+            ggml_cuda_kernel_launch(rms_norm_mul_silu_128_f32<2, M>, lp, x_d, w_d, z_d, dst_d, total_rows, eps, q8, nheads_packed, q8_ne1);
+        } else {
+            const ggml_cuda_kernel_launch_params lp((dim3) ((total_rows + 7) / 8), 256, 0, stream);
+            ggml_cuda_kernel_launch(rms_norm_mul_silu_128_f32<8, M>, lp, x_d, w_d, z_d, dst_d, total_rows, eps, q8, nheads_packed, q8_ne1);
+        }
+    };
+
+    if (mode == 1) {
+        launch(std::integral_constant<int, 1>{});
+        return true;
+    }
+    if (mode == 2) {
+        launch(std::integral_constant<int, 2>{});
+        return true;
+    }
+    if (mode == 3) {
+        launch(std::integral_constant<int, 3>{});
+        return true;
+    }
+    launch(std::integral_constant<int, 0>{});
     return false;
 }
 
