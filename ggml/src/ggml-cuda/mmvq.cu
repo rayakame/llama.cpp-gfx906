@@ -2,6 +2,7 @@
 #include "mmvq-q4-tiles.cuh"
 #include "mmvq-q8-tiles.cuh"
 #include "mmvq-kquant-tiles.cuh"
+#include "mmvq-iq-tiles.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -3258,12 +3259,15 @@ void ggml_cuda_planes_written(const ggml_tensor * tensor, const int device, cuda
     ggml_cuda_q4_tiles_forget(tensor->data, ggml_nbytes(tensor));
     ggml_cuda_q8_tiles_forget(tensor->data, ggml_nbytes(tensor));
     ggml_cuda_kquant_tiles_forget(tensor->data, ggml_nbytes(tensor));
+    ggml_cuda_iq_tiles_forget(tensor->data, ggml_nbytes(tensor));
     if (ggml_cuda_q4_tiles_eligible(tensor, device)) {
         ggml_cuda_q4_tiles_repack(tensor, stream);
     } else if (ggml_cuda_q8_tiles_eligible(tensor, device)) {
         ggml_cuda_q8_tiles_repack(tensor, stream);
     } else if (ggml_cuda_kquant_tiles_eligible(tensor, device)) {
         ggml_cuda_kquant_tiles_repack(tensor, stream);
+    } else if (ggml_cuda_iq_tiles_eligible(tensor, device)) {
+        ggml_cuda_iq_tiles_repack(tensor, stream);
     } else if (ggml_cuda_q8_0_planes_eligible(tensor, device)) {
         ggml_cuda_q8_0_planes_repack(tensor, stream);
     } else if (ggml_cuda_q6_k_planes_eligible(tensor, device)) {
@@ -3359,6 +3363,7 @@ bool ggml_cuda_planes_unrepack(const ggml_tensor * tensor, const int device, cud
     return ggml_cuda_q4_tiles_unrepack(tensor->data, device, stream) ||
            ggml_cuda_q8_tiles_unrepack(tensor->data, device, stream) ||
            ggml_cuda_kquant_tiles_unrepack(tensor->data, device, stream) ||
+           ggml_cuda_iq_tiles_unrepack(tensor->data, device, stream) ||
            q8_0_planes_unrepack(tensor->data, device, stream) ||
            q6_k_planes_unrepack(tensor->data, device, stream);
 }
@@ -4036,11 +4041,13 @@ ggml_cuda_q8_1_begin ggml_cuda_q8_1_cache_begin(ggml_backend_cuda_context & ctx,
         const ggml_type type = n->src[0]->type;
         const bool tile_mv = ggml_cuda_q4_tiles_uses_mv(n->src[0], y->ne[1]) ||
                              ggml_cuda_q8_tiles_uses_mv(n->src[0], y->ne[1]) ||
-                             ggml_cuda_kquant_tiles_uses_mv(n->src[0], y->ne[1]);
+                             ggml_cuda_kquant_tiles_uses_mv(n->src[0], y->ne[1]) ||
+                             ggml_cuda_iq_tiles_uses_mv(n->src[0], y->ne[1]);
         const bool tile_gemm = !tile_mv && (
             (ggml_cuda_q4_tiles(n->src[0]) && ggml_cuda_q4_tiles_can_run(n->src[0], y)) ||
             (ggml_cuda_q8_tiles(n->src[0]) && ggml_cuda_q8_tiles_can_run(n->src[0], y)) ||
-            (ggml_cuda_kquant_tiles(n->src[0]) && ggml_cuda_kquant_tiles_can_run(n->src[0], y)));
+            (ggml_cuda_kquant_tiles(n->src[0]) && ggml_cuda_kquant_tiles_can_run(n->src[0], y)) ||
+            (ggml_cuda_iq_tiles(n->src[0]) && ggml_cuda_iq_tiles_can_run(n->src[0], y)));
         if (tile_mv || (y->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_should_use_mmvq(type, cc, y->ne[1], n->src[0]->ne[1]))) {
             src1   = y;
             layout = 0;
@@ -4125,7 +4132,7 @@ void ggml_cuda_mul_mat_vec_q(
 #if defined(GGML_USE_HIP)
     {
         auto is_tiled = [](const ggml_tensor * t) {
-            return t && (ggml_cuda_q4_tiles(t) || ggml_cuda_q8_tiles(t) || ggml_cuda_kquant_tiles(t));
+            return t && (ggml_cuda_q4_tiles(t) || ggml_cuda_q8_tiles(t) || ggml_cuda_kquant_tiles(t) || ggml_cuda_iq_tiles(t));
         };
         const ggml_tensor * w[4] = { src0, fusion ? fusion->gate : nullptr, fusion ? fusion->shared_up : nullptr, fusion ? fusion->shared_gate : nullptr };
         bool t[4];
@@ -4150,21 +4157,27 @@ void ggml_cuda_mul_mat_vec_q(
                     ggml_cuda_mul_mat_kquant_tiles(ctx, src0, src1, dst, fusion);
                     return;
                 }
+                if (ggml_cuda_iq_tiles(src0) && ggml_cuda_iq_tiles_can_run(src0, src1, fusion)) {
+                    ggml_cuda_mul_mat_iq_tiles(ctx, src0, src1, dst, fusion);
+                    return;
+                }
             }
             ggml_cuda_pool_alloc<char> buf[4];
             ggml_tensor                canonical[4];
             for (int k = 0; k < 4; ++k) {
                 if (t[k]) {
-                    const size_t nb  = ggml_cuda_q4_tiles(w[k]) ? ggml_cuda_q4_tiles_nbytes(w[k])
-                                     : ggml_cuda_q8_tiles(w[k]) ? ggml_cuda_q8_tiles_nbytes(w[k])
-                                                                : ggml_cuda_kquant_tiles_nbytes(w[k]);
+                    const size_t nb  = ggml_cuda_q4_tiles(w[k])     ? ggml_cuda_q4_tiles_nbytes(w[k])
+                                     : ggml_cuda_q8_tiles(w[k])     ? ggml_cuda_q8_tiles_nbytes(w[k])
+                                     : ggml_cuda_kquant_tiles(w[k]) ? ggml_cuda_kquant_tiles_nbytes(w[k])
+                                                                    : ggml_cuda_iq_tiles_nbytes(w[k]);
                     const size_t pad = ggml_cuda_planes_copy_pad(w[k]);
                     buf[k].alloc(ctx.pool(), nb + pad);
                     CUDA_CHECK(cudaMemsetAsync(buf[k].get() + nb, 0, pad, stream));
                     canonical[k]      = *w[k];
-                    canonical[k].data = ggml_cuda_q4_tiles(w[k]) ? ggml_cuda_q4_tiles_unpack(w[k], buf[k].get(), stream)
-                                      : ggml_cuda_q8_tiles(w[k]) ? ggml_cuda_q8_tiles_unpack(w[k], buf[k].get(), stream)
-                                                                 : ggml_cuda_kquant_tiles_unpack(w[k], buf[k].get(), stream);
+                    canonical[k].data = ggml_cuda_q4_tiles(w[k])     ? ggml_cuda_q4_tiles_unpack(w[k], buf[k].get(), stream)
+                                      : ggml_cuda_q8_tiles(w[k])     ? ggml_cuda_q8_tiles_unpack(w[k], buf[k].get(), stream)
+                                      : ggml_cuda_kquant_tiles(w[k]) ? ggml_cuda_kquant_tiles_unpack(w[k], buf[k].get(), stream)
+                                                                     : ggml_cuda_iq_tiles_unpack(w[k], buf[k].get(), stream);
                     w[k]              = &canonical[k];
                 }
             }

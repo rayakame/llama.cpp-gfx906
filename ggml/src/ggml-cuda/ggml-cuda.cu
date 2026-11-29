@@ -37,6 +37,7 @@
 #include "ggml-cuda/mmvq-q4-tiles.cuh"
 #include "ggml-cuda/mmvq-q8-tiles.cuh"
 #include "ggml-cuda/mmvq-kquant-tiles.cuh"
+#include "ggml-cuda/mmvq-iq-tiles.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -799,27 +800,31 @@ struct ggml_backend_cuda_buffer_context {
 };
 
 static inline bool ggml_cuda_any_tiles(const ggml_tensor * t) {
-    return t && (ggml_cuda_q4_tiles(t) || ggml_cuda_q8_tiles(t) || ggml_cuda_kquant_tiles(t));
+    return t && (ggml_cuda_q4_tiles(t) || ggml_cuda_q8_tiles(t) || ggml_cuda_kquant_tiles(t) || ggml_cuda_iq_tiles(t));
 }
 static inline void ggml_cuda_any_tiles_forget(const void * base, size_t size) {
     ggml_cuda_q4_tiles_forget(base, size);
     ggml_cuda_q8_tiles_forget(base, size);
     ggml_cuda_kquant_tiles_forget(base, size);
+    ggml_cuda_iq_tiles_forget(base, size);
 }
 static inline bool ggml_cuda_any_tiles_set(const ggml_tensor * t, const void * data, size_t offset, size_t size, cudaStream_t stream) {
     return ggml_cuda_q4_tiles_set(t, data, offset, size, stream) ||
            ggml_cuda_q8_tiles_set(t, data, offset, size, stream) ||
-           ggml_cuda_kquant_tiles_set(t, data, offset, size, stream);
+           ggml_cuda_kquant_tiles_set(t, data, offset, size, stream) ||
+           ggml_cuda_iq_tiles_set(t, data, offset, size, stream);
 }
 static inline bool ggml_cuda_any_tiles_get(const ggml_tensor * t, void * data, size_t offset, size_t size, cudaStream_t stream) {
     return ggml_cuda_q4_tiles_get(t, data, offset, size, stream) ||
            ggml_cuda_q8_tiles_get(t, data, offset, size, stream) ||
-           ggml_cuda_kquant_tiles_get(t, data, offset, size, stream);
+           ggml_cuda_kquant_tiles_get(t, data, offset, size, stream) ||
+           ggml_cuda_iq_tiles_get(t, data, offset, size, stream);
 }
 static inline bool ggml_cuda_any_tiles_can_fuse_gate(const ggml_tensor * up, const ggml_tensor * gate, int64_t ncols_dst) {
     return ggml_cuda_q4_tiles_can_fuse_gate(up, gate, ncols_dst) ||
            ggml_cuda_q8_tiles_can_fuse_gate(up, gate, ncols_dst) ||
-           ggml_cuda_kquant_tiles_can_fuse_gate(up, gate, ncols_dst);
+           ggml_cuda_kquant_tiles_can_fuse_gate(up, gate, ncols_dst) ||
+           ggml_cuda_iq_tiles_can_fuse_gate(up, gate, ncols_dst);
 }
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -2462,17 +2467,23 @@ static void ggml_cuda_mul_mat_any_tiles_dispatch(ggml_backend_cuda_context & ctx
             ggml_cuda_mul_mat_kquant_tiles(ctx, src0, src1, dst);
             return;
         }
+        if (ggml_cuda_iq_tiles(src0) && ggml_cuda_iq_tiles_can_run(src0, src1)) {
+            ggml_cuda_mul_mat_iq_tiles(ctx, src0, src1, dst);
+            return;
+        }
     }
-    const size_t nbytes = ggml_cuda_q4_tiles(src0) ? ggml_cuda_q4_tiles_nbytes(src0)
-                        : ggml_cuda_q8_tiles(src0) ? ggml_cuda_q8_tiles_nbytes(src0)
-                                                   : ggml_cuda_kquant_tiles_nbytes(src0);
+    const size_t nbytes = ggml_cuda_q4_tiles(src0)     ? ggml_cuda_q4_tiles_nbytes(src0)
+                        : ggml_cuda_q8_tiles(src0)     ? ggml_cuda_q8_tiles_nbytes(src0)
+                        : ggml_cuda_kquant_tiles(src0) ? ggml_cuda_kquant_tiles_nbytes(src0)
+                                                       : ggml_cuda_iq_tiles_nbytes(src0);
     const size_t npad   = ggml_cuda_planes_copy_pad(src0);
     ggml_cuda_pool_alloc<char> canonical(ctx.pool(), nbytes + npad);
     CUDA_CHECK(cudaMemsetAsync(canonical.get() + nbytes, 0, npad, ctx.stream()));
     ggml_tensor src0_c = *src0;
-    src0_c.data = ggml_cuda_q4_tiles(src0) ? ggml_cuda_q4_tiles_unpack(src0, canonical.get(), ctx.stream())
-                : ggml_cuda_q8_tiles(src0) ? ggml_cuda_q8_tiles_unpack(src0, canonical.get(), ctx.stream())
-                                           : ggml_cuda_kquant_tiles_unpack(src0, canonical.get(), ctx.stream());
+    src0_c.data = ggml_cuda_q4_tiles(src0)     ? ggml_cuda_q4_tiles_unpack(src0, canonical.get(), ctx.stream())
+                : ggml_cuda_q8_tiles(src0)     ? ggml_cuda_q8_tiles_unpack(src0, canonical.get(), ctx.stream())
+                : ggml_cuda_kquant_tiles(src0) ? ggml_cuda_kquant_tiles_unpack(src0, canonical.get(), ctx.stream())
+                                               : ggml_cuda_iq_tiles_unpack(src0, canonical.get(), ctx.stream());
     if (dst->op == GGML_OP_MUL_MAT_ID) {
         ggml_tensor dst_c = *dst;
         dst_c.src[0] = &src0_c;
