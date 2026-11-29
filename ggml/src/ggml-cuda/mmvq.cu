@@ -3893,44 +3893,74 @@ char * ggml_cuda_q8_1_cache_new(
     return q8_1_cache_usable(ctx, src1) ? q8_1_cache_store(ctx, src1, layout, size, size_alloc) : nullptr;
 }
 
-char * ggml_cuda_q8_1_cache_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx) {
+static bool norm_mmq_q8_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_NORM_MMQ_Q8");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+ggml_cuda_q8_1_begin ggml_cuda_q8_1_cache_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx) {
+    ggml_cuda_q8_1_begin res;
 #if defined(GGML_USE_VMM)
     GGML_UNUSED_VARS(ctx, cgraph, node_idx);
-    return nullptr;
+    return res;
 #else
     const ggml_tensor * t = cgraph->nodes[node_idx];
     if (ctx.cur_cgraph != cgraph || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
-        return nullptr;
+        return res;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_tensor * src1 = nullptr;
+    int layout = 0;
     for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + 64 && src1 == nullptr; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op != GGML_OP_MUL_MAT || !ggml_is_quantized(n->src[0]->type)) {
             continue;
         }
-        // the mat-vec may read t through a reshape (the GDN output projection does)
+        // the matmul may read t through a reshape (the GDN output projection does)
         const ggml_tensor * y = n->src[1];
-        if ((y == t || (y->op == GGML_OP_RESHAPE && y->src[0] == t)) && ggml_is_contiguous(y) &&
-                y->ne[0] % MATRIX_ROW_PADDING == 0 && y->ne[1] <= MMVQ_MAX_BATCH_SIZE && y->ne[2] == 1 && y->ne[3] == 1 &&
-                ggml_cuda_should_use_mmvq(n->src[0]->type, cc, y->ne[1], n->src[0]->ne[1])) {
-            src1 = y;
+        if (!((y == t || (y->op == GGML_OP_RESHAPE && y->src[0] == t)) && ggml_is_contiguous(y) &&
+                y->ne[0] % MATRIX_ROW_PADDING == 0 && y->ne[2] == 1 && y->ne[3] == 1)) {
+            continue;
+        }
+        const ggml_type type = n->src[0]->type;
+        if (y->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_should_use_mmvq(type, cc, y->ne[1], n->src[0]->ne[1])) {
+            src1   = y;
+            layout = 0;
+        } else if (norm_mmq_q8_enabled() &&
+                !ggml_cuda_should_use_mmvq(type, cc, y->ne[1], n->src[0]->ne[1]) &&
+                ggml_cuda_should_use_mmq(type, cc, y->ne[1], 0) &&
+                type != GGML_TYPE_NVFP4 && type != GGML_TYPE_MXFP4) {
+            const mmq_q8_1_ds_layout ds = mmq_get_q8_1_ds_layout(type);
+            if (ds == MMQ_Q8_1_DS_LAYOUT_D4 || ds == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                src1   = y;
+                layout = 1 + (int) ds;
+            }
         }
     }
     if (src1 == nullptr) {
-        return nullptr;
+        return res;
     }
-    const size_t size = src1->ne[1] * (src1->ne[0] / QK8_1) * sizeof(block_q8_1);
+    const size_t size = (size_t) src1->ne[1] * (src1->ne[0] / QK8_1) * sizeof(block_q8_1);
+    const size_t padding_max = layout > 0 ? GGML_PAD(128 * sizeof(block_q8_1_mmq), 1024 * sizeof(int)) : 0;
+    const size_t size_alloc  = size + padding_max;
     auto & c = ctx.q8_1_cache;
     c.reset();
-    c.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), size);
+    c.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), size_alloc);
     c.src1       = src1;
     c.data       = src1->data;
     c.node_idx   = node_idx;
     c.stream     = ctx.stream();
+    c.layout     = layout;
     c.size       = size;
-    c.size_alloc = size;
-    return c.buf->get();
+    c.size_alloc = size_alloc;
+    res.ptr    = c.buf->get();
+    res.layout = layout;
+    res.ne0    = src1->ne[0];
+    res.ne1    = src1->ne[1];
+    return res;
 #endif // defined(GGML_USE_VMM)
 }
 

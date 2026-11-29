@@ -19,9 +19,16 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 // Whether a MUL_MAT with 2..8 columns can run up, gate and GLU as one mat-vec (the GCN row-group kernel).
 bool ggml_cuda_mmvq_gcn_mc_gate(ggml_type type, int cc, int64_t ncols_dst, int64_t nrows_x);
 
-// A q8_1 buffer for node node_idx of the graph being evaluated that later mat-vecs on it will use, if one of them
-// follows; the caller fills it in the layout of quantize_q8_1 or resets ctx.q8_1_cache.
-char * ggml_cuda_q8_1_cache_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
+struct ggml_cuda_q8_1_begin {
+    char *  ptr    = nullptr;
+    int     layout = 0; // 0: quantize_q8_1, 1 + mmq_q8_1_ds_layout: quantize_mmq_q8_1
+    int64_t ne0    = 0;
+    int64_t ne1    = 0;
+};
+
+// A q8_1 buffer for node node_idx of the graph being evaluated that later mat-vecs or MMQ matmuls on it will use,
+// if one of them follows; the caller fills it in the requested layout or resets ctx.q8_1_cache.
+ggml_cuda_q8_1_begin ggml_cuda_q8_1_cache_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 
 // gfx906: Q8_0 weights are rearranged into planes when their last bytes are uploaded; the mat-vec and MMQ read them.
 bool ggml_cuda_q8_0_planes_eligible(const ggml_tensor * tensor, int device);

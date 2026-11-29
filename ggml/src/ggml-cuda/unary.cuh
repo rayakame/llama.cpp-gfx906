@@ -91,8 +91,9 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// q8: optional buffer for a q8_1 copy of the result (the layout of quantize_q8_1); returns whether it was written
-bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8 = nullptr);
+// q8: optional buffer for a q8_1 copy of the result (layout 0: quantize_q8_1, 1+ds: quantize_mmq_q8_1); returns whether it was written
+bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                            void * q8 = nullptr, int q8_layout = 0, int64_t q8_ne0 = 0, int64_t q8_ne1 = 0);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 

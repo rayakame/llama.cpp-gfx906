@@ -5339,8 +5339,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_ADD && ggml_cuda_add_rms_norm_fusion_enabled() && ggml_cuda_should_fuse_add_rms_norm_mul(cgraph, i)) {
-        char * q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 2);
-        if (!ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], q8) && q8 != nullptr) {
+        const ggml_cuda_q8_1_begin q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 2);
+        if (!ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                q8.ptr, q8.layout, q8.ne0, q8.ne1) && q8.ptr != nullptr) {
             cuda_ctx->q8_1_cache.reset();
         }
         return 2;
@@ -5890,8 +5891,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        char * q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 1);
-        if (!ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], q8) && q8 != nullptr) {
+        const ggml_cuda_q8_1_begin q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 1);
+        if (!ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1],
+                q8.ptr, q8.layout, q8.ne0, q8.ne1) && q8.ptr != nullptr) {
             cuda_ctx->q8_1_cache.reset();
         }
         return 1;
@@ -5915,8 +5917,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        char * q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 1);
-        if (!ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], q8) && q8 != nullptr) {
+        const ggml_cuda_q8_1_begin q8 = ggml_cuda_q8_1_cache_begin(*cuda_ctx, cgraph, i + 1);
+        if (!ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1],
+                q8.ptr, q8.layout, q8.ne0, q8.ne1) && q8.ptr != nullptr) {
             cuda_ctx->q8_1_cache.reset();
         }
         return 1;

@@ -1,5 +1,7 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include "mmq.cuh"
+#include "mmvq.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -334,19 +336,110 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     }
 }
 
+template <float (*op)(float), int q8_mode, bool contiguous>
+static __global__ void unary_gated_vec_q8_mmq_kernel(
+        const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ dst,
+        block_q8_1_mmq * __restrict__ q8,
+        const int64_t n4, const int64_t o0_4, const int64_t o1_4, const int q8_ne0_4, const int q8_ne1) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int i4  = blockIdx.y * blockDim.x + threadIdx.x;
+    if (i4 >= q8_ne0_4) {
+        return;
+    }
+
+    const int64_t flat4 = (int64_t) row * q8_ne0_4 + i4;
+    const float4 * x4   = (const float4 *) x;
+    const float4 * g4   = (const float4 *) g;
+    float4 *       dst4 = (float4 *) dst;
+
+    ggml_cuda_pdl_sync();
+    float4 xv, gv;
+    if constexpr (contiguous) {
+        xv = x4[flat4];
+        gv = g4[flat4];
+    } else {
+        const int64_t r_src = flat4 / n4;
+        const int64_t c_src = flat4 - r_src * n4;
+        xv = x4[r_src * o0_4 + c_src];
+        gv = g4[r_src * o1_4 + c_src];
+    }
+
+    float4 r;
+    r.x = op(xv.x) * gv.x;
+    r.y = op(xv.y) * gv.y;
+    r.z = op(xv.z) * gv.z;
+    r.w = op(xv.w) * gv.w;
+    dst4[flat4] = r;
+
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+    amax = warp_reduce_max<QK8_1/4>(amax);
+    const float d     = amax / 127.0f;
+    const float inv_d = amax == 0.0f ? 0.0f : 127.0f / amax;
+    char4 q;
+    q.x = (int8_t) roundf(r.x * inv_d);
+    q.y = (int8_t) roundf(r.y * inv_d);
+    q.z = (int8_t) roundf(r.z * inv_d);
+    q.w = (int8_t) roundf(r.w * inv_d);
+
+    const int k_block = i4 / (QK8_1_MMQ / 4);
+    const int iqs4    = i4 % (QK8_1_MMQ / 4);
+    block_q8_1_mmq * yb = q8 + (int64_t) k_block * q8_ne1 + row;
+    ((char4 *) yb->qs)[iqs4] = q;
+    if constexpr (q8_mode == 2) {
+        if (iqs4 % (QK8_1 / 4) == 0) {
+            yb->d4[iqs4 / (QK8_1 / 4)] = d;
+        }
+    } else {
+        const int sum = warp_reduce_sum<QK8_1/4>((int) q.x + (int) q.y + (int) q.z + (int) q.w);
+        if (iqs4 % (QK8_1 / 4) == 0) {
+            yb->ds4[iqs4 / (QK8_1 / 4)] = make_half2(d, d * sum);
+        }
+    }
+}
+
 template <float (*op)(float), typename T>
-static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream,
-                             block_q8_1 * q8 = nullptr) {
+static bool unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream,
+                             void * q8 = nullptr, int q8_layout = 0, int64_t q8_ne0 = 0, int64_t q8_ne1 = 0) {
+    if constexpr (std::is_same_v<T, float>) {
+        if (q8 != nullptr && q8_layout > 0) {
+            const int mode = q8_layout == 1 + MMQ_Q8_1_DS_LAYOUT_D4  ? 2 :
+                             q8_layout == 1 + MMQ_Q8_1_DS_LAYOUT_DS4 ? 3 : 0;
+            if (mode != 0 && n % 4 == 0 && o0 % 4 == 0 && o1 % 4 == 0 &&
+                    q8_ne0 > 0 && q8_ne1 > 0 && q8_ne0 % QK8_1_MMQ == 0 && q8_ne0 * q8_ne1 == k &&
+                    (((uintptr_t) x | (uintptr_t) g | (uintptr_t) dst) & 15) == 0) {
+                const int q8_ne0_4 = (int) (q8_ne0 / 4);
+                const dim3 grid((unsigned) q8_ne1, (unsigned) ((q8_ne0_4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), 1);
+                const ggml_cuda_kernel_launch_params lp(grid, CUDA_GLU_BLOCK_SIZE, 0, stream);
+                const bool contig = o0 == n && o1 == n;
+                if (mode == 2) {
+                    if (contig) {
+                        ggml_cuda_kernel_launch(unary_gated_vec_q8_mmq_kernel<op, 2, true>,  lp, x, g, dst, (block_q8_1_mmq *) q8, n/4, o0/4, o1/4, q8_ne0_4, (int) q8_ne1);
+                    } else {
+                        ggml_cuda_kernel_launch(unary_gated_vec_q8_mmq_kernel<op, 2, false>, lp, x, g, dst, (block_q8_1_mmq *) q8, n/4, o0/4, o1/4, q8_ne0_4, (int) q8_ne1);
+                    }
+                } else {
+                    if (contig) {
+                        ggml_cuda_kernel_launch(unary_gated_vec_q8_mmq_kernel<op, 3, true>,  lp, x, g, dst, (block_q8_1_mmq *) q8, n/4, o0/4, o1/4, q8_ne0_4, (int) q8_ne1);
+                    } else {
+                        ggml_cuda_kernel_launch(unary_gated_vec_q8_mmq_kernel<op, 3, false>, lp, x, g, dst, (block_q8_1_mmq *) q8, n/4, o0/4, o1/4, q8_ne0_4, (int) q8_ne1);
+                    }
+                }
+                return true;
+            }
+            q8 = nullptr;
+        }
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     if constexpr (std::is_same_v<T, float>) {
-        if (q8 != nullptr) {
-            GGML_ASSERT(k % QK8_1 == 0);
-            ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T, true>, launch_params, x, g, dst, k, n, o0, o1, q8);
-            return;
+        if (q8 != nullptr && k % QK8_1 == 0) {
+            ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T, true>, launch_params, x, g, dst, k, n, o0, o1, (block_q8_1 *) q8);
+            return true;
         }
     }
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1, (block_q8_1 *) nullptr);
+    return false;
 }
 
 template <float (*op)(float)>
@@ -408,7 +501,18 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        static const bool glu_q8_enabled = [] {
+            const char * s = getenv("GGML_CUDA_NORM_MMQ_Q8");
+            return s == nullptr || atoi(s) != 0;
+        }();
+        ggml_cuda_q8_1_begin q8;
+        if (glu_q8_enabled && ctx.cur_cgraph != nullptr && ctx.cur_node_idx >= 0 && ctx.cur_cgraph->nodes[ctx.cur_node_idx] == dst) {
+            q8 = ggml_cuda_q8_1_cache_begin(ctx, ctx.cur_cgraph, ctx.cur_node_idx);
+        }
+        if (!unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream,
+                                  q8.ptr, q8.layout, q8.ne0, q8.ne1) && q8.ptr != nullptr) {
+            ctx.q8_1_cache.reset();
+        }
     }
 }
 
@@ -727,7 +831,8 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 /* fused unary + mul */
 
 template <float (*op)(float)>
-static bool ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8) {
+static bool ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                        void * q8, int q8_layout, int64_t q8_ne0, int64_t q8_ne1) {
     // unary_node: UNARY op applied to unary_node->src[0]
     // mul_node:   MUL(a, b) where one of a/b is unary_node
     // Output goes to mul_node->data
@@ -761,24 +866,24 @@ static bool ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
-        const bool write_q8 = q8 != nullptr && k % QK8_1 == 0 && ggml_is_contiguous(mul_node);
-        unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
-                             (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream,
-                             write_q8 ? (block_q8_1 *) q8 : nullptr);
-        return write_q8;
+        const bool can_q8 = q8 != nullptr && ggml_is_contiguous(mul_node);
+        return unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
+                                    (float *) mul_node->data, k, nc,
+                                    unary_stride / sizeof(float), other_stride / sizeof(float), stream,
+                                    can_q8 ? q8 : nullptr, q8_layout, q8_ne0, q8_ne1);
     }
     return false;
 }
 
-bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8) {
+bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                            void * q8, int q8_layout, int64_t q8_ne0, int64_t q8_ne1) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
-            return ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, q8);
+            return ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, q8, q8_layout, q8_ne0, q8_ne1);
         case GGML_UNARY_OP_SIGMOID:
-            return ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node, q8);
+            return ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node, q8, q8_layout, q8_ne0, q8_ne1);
         case GGML_UNARY_OP_SOFTPLUS:
-            return ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node, q8);
+            return ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node, q8, q8_layout, q8_ne0, q8_ne1);
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
