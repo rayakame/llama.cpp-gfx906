@@ -6429,10 +6429,39 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+static ggml_backend_buffer_t ggml_cuda_tensor_buffer(const ggml_tensor * t) {
+    while (t && !t->buffer && t->view_src) {
+        t = t->view_src;
+    }
+    return t ? t->buffer : nullptr;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    // Unrepack GPU GET_ROWS weights before capture because cudaMalloc and device sync fail inside capture.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_GET_ROWS && node->src[0] &&
+                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]))) {
+            ggml_backend_buffer_t src_buf = ggml_cuda_tensor_buffer(node->src[0]);
+            if (src_buf && ggml_backend_buft_is_cuda(src_buf->buft)) {
+                ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) src_buf->buft->context;
+                if (buft_ctx->device == cuda_ctx->device) {
+                    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+                    ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+                    if (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0])) {
+                        if (!ggml_cuda_planes_unrepack(node->src[0], cuda_ctx->device, cuda_ctx->stream()) &&
+                                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]))) {
+                            return GGML_STATUS_ALLOC_FAILED;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -7326,22 +7355,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda(op->src[i]->buffer->buft)) {
-            ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)op->src[i]->buffer->buft->context;
+        ggml_backend_buffer_t src_buf = ggml_cuda_tensor_buffer(op->src[i]);
+        if (src_buf && ggml_backend_buft_is_cuda(src_buf->buft)) {
+            ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)src_buf->buft->context;
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
             }
         }
-        // only MUL_MAT and MUL_MAT_ID read a Q8_0 weight in planes; the other ops get it through the canonical get_tensor.
-        // Views read nothing: the MTP draft head is a row view of output.weight (LLAMA_MTP_HEAD_ROWS).
-        if (op->src[i] && op->src[i]->type == GGML_TYPE_Q8_0 && !(i == 0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID)) &&
+        // Only MUL_MAT and MUL_MAT_ID read packed weights directly; graph_compute unrepacks GPU GET_ROWS weights.
+        if (op->src[i] && !(i == 0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID)) &&
                 !ggml_op_is_empty(op->op) &&
-                ggml_cuda_q8_0_planes(op->src[i])) {
-            return false;
-        }
-        // only MUL_MAT and MUL_MAT_ID read a Q6_K weight in planes; the other ops get it through the canonical get_tensor
-        if (op->src[i] && op->src[i]->type == GGML_TYPE_Q6_K && !(i == 0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID)) &&
-                !ggml_op_is_empty(op->op) && ggml_cuda_q6_k_planes(op->src[i])) {
+                (ggml_cuda_q8_0_planes(op->src[i]) || ggml_cuda_q6_k_planes(op->src[i]))) {
+            if (i == 0 && op->op == GGML_OP_GET_ROWS && src_buf && ggml_backend_buft_is_cuda(src_buf->buft)) {
+                continue;
+            }
             return false;
         }
     }

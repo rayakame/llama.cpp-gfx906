@@ -3255,6 +3255,95 @@ void ggml_cuda_planes_written(const ggml_tensor * tensor, const int device, cuda
     }
 }
 
+static bool q8_0_planes_unrepack(const void * ptr, const int device, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if (q8_0_planes_count.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(q8_0_planes_mutex);
+    auto it = q8_0_planes_ranges.upper_bound((const char *) ptr);
+    if (it == q8_0_planes_ranges.begin()) {
+        return false;
+    }
+    --it;
+    if ((const char *) ptr >= it->second) {
+        return false;
+    }
+    const char * lo     = it->first;
+    const size_t nbytes = (size_t) (it->second - lo);
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    q8_0_planes_convert_cuda(lo, (char *) lo, nbytes / (8*sizeof(block_q8_0)), false, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    q8_0_planes_ranges.erase(it);
+    q8_0_planes_count = (int) q8_0_planes_ranges.size();
+    planes_epoch.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    GGML_UNUSED_VARS(ptr, device, stream);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+static bool q6_k_planes_unrepack(const void * ptr, const int device, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if (q6_k_planes_count.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(q6_k_planes_mutex);
+    auto it = q6_k_planes_ranges.upper_bound((const char *) ptr);
+    if (it == q6_k_planes_ranges.begin()) {
+        return false;
+    }
+    --it;
+    if ((const char *) ptr >= it->second.hi) {
+        return false;
+    }
+    const q6_k_planes_range r = it->second;
+    const int    nb        = (int) (r.ne0 / QK_K);
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    const int    nrows     = (int) ((size_t) (r.hi - r.lo) / row_bytes);
+    int          chunk     = std::max(1, std::min(nrows, (int) ((16u << 20) / row_bytes)));
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    char * tmp = nullptr;
+    cudaError_t err = cudaMalloc((void **) &tmp, (size_t) chunk * row_bytes);
+    if (err != cudaSuccess && chunk > 1) {
+        (void) cudaGetLastError();
+        chunk = 1;
+        err = cudaMalloc((void **) &tmp, row_bytes);
+    }
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (int r0 = 0; r0 < nrows; r0 += chunk) {
+        const int nr = std::min(chunk, nrows - r0);
+        char * p = (char *) r.lo + (size_t) r0 * row_bytes;
+        q6_k_rp_unpack<<<nr, 256, 0, stream>>>(p, tmp, nb);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(p, tmp, (size_t) nr * row_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+    q6_k_planes_ranges.erase(it);
+    q6_k_planes_count = (int) q6_k_planes_ranges.size();
+    planes_epoch.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    GGML_UNUSED_VARS(ptr, device, stream);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+bool ggml_cuda_planes_unrepack(const ggml_tensor * tensor, const int device, cudaStream_t stream) {
+    if (!tensor || !tensor->data) {
+        return false;
+    }
+    return q8_0_planes_unrepack(tensor->data, device, stream) ||
+           q6_k_planes_unrepack(tensor->data, device, stream);
+}
+
 bool ggml_cuda_q8_0_planes_direct(const ggml_tensor * tensor) {
 #if defined(GGML_USE_HIP)
     constexpr size_t gs = 8*sizeof(block_q8_0);
