@@ -973,8 +973,9 @@ static __global__ void flash_attn_tile(
     constexpr int nbatch_K  = ggml_cuda_fattn_tile_get_nbatch_K (DKQ, DV, ncols1*ncols2, gfx906);
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
-
-    const int col_Q_0 = blockIdx.x * ncols1; // Index of the first Q column for this CUDA block to work on.
+    // Run longest causal tiles first so long tails do not straggle at the end of a wave.
+    const int jt      = (gridDim.y == 1 && KV_max != nullptr) ? (int(gridDim.x) - 1 - int(blockIdx.x)) : int(blockIdx.x);
+    const int col_Q_0 = jt * ncols1; // Index of the first Q column for this CUDA block to work on.
 
     const int sequence = blockIdx.z / (ne02/ncols2);
     const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
@@ -1034,7 +1035,7 @@ static __global__ void flash_attn_tile(
 
     if constexpr (kv_prefetch) {
         static_assert(ncols2 > 1, "bad kv_prefetch");
-        const int k_VKQ_max_pf = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+        const int k_VKQ_max_pf = KV_max ? KV_max[sequence*gridDim.x + jt] : ne11;
         if (int(blockIdx.y)*nbatch_fa < k_VKQ_max_pf) {
             flash_attn_tile_pf_copy<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, false>
                 (K_h2 + int64_t(blockIdx.y*nbatch_fa)*stride_K2, nullptr, KV_pf, stride_K2);
@@ -1092,7 +1093,7 @@ static __global__ void flash_attn_tile(
     }
 
     // Main loop over KV cache:
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + jt] : ne11;
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
@@ -1112,7 +1113,7 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.
         // A K/V tile that is fully masked for all queries of this block adds exactly zero, so it is skipped.
-        const int * tile_vis = KV_vis ? KV_vis + (int64_t(sequence)*gridDim.x + blockIdx.x)*(ne11/nbatch_fa) : nullptr;
+        const int * tile_vis = KV_vis ? KV_vis + (int64_t(sequence)*gridDim.x + jt)*(ne11/nbatch_fa) : nullptr;
         int vis_next = tile_vis && int(blockIdx.y*nbatch_fa) < k_VKQ_max ? tile_vis[blockIdx.y] : 1;
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
             const int vis = vis_next;
