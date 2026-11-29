@@ -34,6 +34,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmvq-q4-tiles.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -770,6 +771,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (rms_norm_mb_slots[i] != nullptr) {
             CUDA_CHECK(cudaFree(rms_norm_mb_slots[i]));
         }
+        if (tile_splitk_cnts[i] != nullptr) {
+            CUDA_CHECK(cudaFree(tile_splitk_cnts[i]));
+        }
 #endif
     }
 }
@@ -792,10 +796,27 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+static inline bool ggml_cuda_any_tiles(const ggml_tensor * t) {
+    return t && ggml_cuda_q4_tiles(t);
+}
+static inline void ggml_cuda_any_tiles_forget(const void * base, size_t size) {
+    ggml_cuda_q4_tiles_forget(base, size);
+}
+static inline bool ggml_cuda_any_tiles_set(const ggml_tensor * t, const void * data, size_t offset, size_t size, cudaStream_t stream) {
+    return ggml_cuda_q4_tiles_set(t, data, offset, size, stream);
+}
+static inline bool ggml_cuda_any_tiles_get(const ggml_tensor * t, void * data, size_t offset, size_t size, cudaStream_t stream) {
+    return ggml_cuda_q4_tiles_get(t, data, offset, size, stream);
+}
+static inline bool ggml_cuda_any_tiles_can_fuse_gate(const ggml_tensor * up, const ggml_tensor * gate, int64_t ncols_dst) {
+    return ggml_cuda_q4_tiles_can_fuse_gate(up, gate, ncols_dst);
+}
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     ggml_cuda_q8_0_planes_forget(ctx->dev_ptr, buffer->size);
     ggml_cuda_q6_k_planes_forget(ctx->dev_ptr, buffer->size);
+    ggml_cuda_any_tiles_forget(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -835,7 +856,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
-    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor)) {
+    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor) || ggml_cuda_any_tiles(tensor)) {
         const std::vector<uint8_t> fill(size, value);
         ggml_backend_cuda_buffer_set_tensor(buffer, tensor, fill.data(), offset, size);
         return;
@@ -849,7 +870,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ggml_cuda_q8_0_planes_set(tensor, data, offset, size, cudaStreamPerThread) || ggml_cuda_q6_k_planes_set(tensor, data, offset, size, cudaStreamPerThread)) {
+    if (ggml_cuda_q8_0_planes_set(tensor, data, offset, size, cudaStreamPerThread) ||
+            ggml_cuda_q6_k_planes_set(tensor, data, offset, size, cudaStreamPerThread) ||
+            ggml_cuda_any_tiles_set(tensor, data, offset, size, cudaStreamPerThread)) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -863,7 +886,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ggml_cuda_q8_0_planes_get(tensor, data, offset, size, cudaStreamPerThread) || ggml_cuda_q6_k_planes_get(tensor, data, offset, size, cudaStreamPerThread)) {
+    if (ggml_cuda_q8_0_planes_get(tensor, data, offset, size, cudaStreamPerThread) ||
+            ggml_cuda_q6_k_planes_get(tensor, data, offset, size, cudaStreamPerThread) ||
+            ggml_cuda_any_tiles_get(tensor, data, offset, size, cudaStreamPerThread)) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -874,7 +899,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
-    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor)) {
+    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor) || ggml_cuda_any_tiles(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_cuda_buffer_set_tensor(buffer, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -890,7 +915,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
-    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor)) {
+    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor) || ggml_cuda_any_tiles(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_cuda_buffer_get_tensor(buffer, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -908,7 +933,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_cuda_set_device(ctx->device);
 
     for (size_t i = 0; i < n_tensors; i++) {
-        if (sizes[i] == 0 || ggml_cuda_q8_0_planes_set(tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread) || ggml_cuda_q6_k_planes_set(tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread)) {
+        if (sizes[i] == 0 || ggml_cuda_q8_0_planes_set(tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread) ||
+                ggml_cuda_q6_k_planes_set(tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread) ||
+                ggml_cuda_any_tiles_set(tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread)) {
             continue;
         }
         CUDA_CHECK(cudaMemcpyAsync(
@@ -931,7 +958,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_cuda_set_device(ctx->device);
 
     for (size_t i = 0; i < n_tensors; i++) {
-        if (ggml_cuda_q8_0_planes(tensors[i]) || ggml_cuda_q6_k_planes(tensors[i])) {
+        if (ggml_cuda_q8_0_planes(tensors[i]) || ggml_cuda_q6_k_planes(tensors[i]) || ggml_cuda_any_tiles(tensors[i])) {
             for (size_t j = 0; j < n_tensors; j++) {
                 ggml_backend_cuda_buffer_get_tensor(buffer, tensors[j], data[j], offsets[j], sizes[j]);
             }
@@ -960,7 +987,9 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
-    if (ggml_backend_buffer_is_cuda(src->buffer) && !ggml_cuda_q8_0_planes(src) && !ggml_cuda_q8_0_planes(dst) && !ggml_cuda_q6_k_planes(src) && !ggml_cuda_q6_k_planes(dst)) {
+    if (ggml_backend_buffer_is_cuda(src->buffer) && !ggml_cuda_q8_0_planes(src) && !ggml_cuda_q8_0_planes(dst) &&
+            !ggml_cuda_q6_k_planes(src) && !ggml_cuda_q6_k_planes(dst) &&
+            !ggml_cuda_any_tiles(src) && !ggml_cuda_any_tiles(dst)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -990,7 +1019,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         if (!ggml_backend_buffer_is_cuda(src_buf) || ggml_cuda_q8_0_planes(srcs[i]) || ggml_cuda_q8_0_planes(dsts[i]) ||
-                ggml_cuda_q6_k_planes(srcs[i]) || ggml_cuda_q6_k_planes(dsts[i])) {
+                ggml_cuda_q6_k_planes(srcs[i]) || ggml_cuda_q6_k_planes(dsts[i]) ||
+                ggml_cuda_any_tiles(srcs[i]) || ggml_cuda_any_tiles(dsts[i])) {
             return false;
         }
     }
@@ -1041,6 +1071,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     ggml_cuda_q8_0_planes_forget(ctx->dev_ptr, buffer->size);
     ggml_cuda_q6_k_planes_forget(ctx->dev_ptr, buffer->size);
+    ggml_cuda_any_tiles_forget(ctx->dev_ptr, buffer->size);
 }
 
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
@@ -2305,7 +2336,8 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int device = ggml_cuda_get_device();
     if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device, up_scale, gate_scale) || bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0]) ||
             ggml_cuda_q8_0_planes(up->src[0]) || ggml_cuda_q8_0_planes(gate->src[0]) ||
-            ggml_cuda_q6_k_planes(up->src[0]) || ggml_cuda_q6_k_planes(gate->src[0])) {
+            ggml_cuda_q6_k_planes(up->src[0]) || ggml_cuda_q6_k_planes(gate->src[0]) ||
+            ggml_cuda_any_tiles(up->src[0]) || ggml_cuda_any_tiles(gate->src[0])) {
         return false;
     }
 
@@ -2404,6 +2436,30 @@ static void ggml_cuda_mul_mat_q6_k_planes(ggml_backend_cuda_context & ctx, const
     }
 }
 
+static void ggml_cuda_mul_mat_any_tiles_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const ggml_prec prec_src1 = dst->op == GGML_OP_MUL_MAT ? ggml_prec_get_src(dst, 1) : GGML_PREC_UNDEFINED;
+    const bool prec_ok = prec_src1 != GGML_PREC_F32 && prec_src1 != GGML_PREC_BF16;
+    if (prec_ok && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && dst->op != GGML_OP_MUL_MAT_ID) {
+        if (ggml_cuda_q4_tiles(src0) && ggml_cuda_q4_tiles_can_run(src0, src1)) {
+            ggml_cuda_mul_mat_q4_tiles(ctx, src0, src1, dst);
+            return;
+        }
+    }
+    const size_t nbytes = ggml_cuda_q4_tiles_nbytes(src0);
+    const size_t npad   = ggml_cuda_planes_copy_pad(src0);
+    ggml_cuda_pool_alloc<char> canonical(ctx.pool(), nbytes + npad);
+    CUDA_CHECK(cudaMemsetAsync(canonical.get() + nbytes, 0, npad, ctx.stream()));
+    ggml_tensor src0_c = *src0;
+    src0_c.data = ggml_cuda_q4_tiles_unpack(src0, canonical.get(), ctx.stream());
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        ggml_tensor dst_c = *dst;
+        dst_c.src[0] = &src0_c;
+        ggml_cuda_mul_mat_id(ctx, &dst_c);
+    } else {
+        ggml_cuda_mul_mat(ctx, &src0_c, src1, dst);
+    }
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2417,6 +2473,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ggml_cuda_q6_k_planes(src0)) {
         ggml_cuda_mul_mat_q6_k_planes(ctx, src0, src1, dst);
+        return;
+    }
+    if (ggml_cuda_any_tiles(src0)) {
+        ggml_cuda_mul_mat_any_tiles_dispatch(ctx, src0, src1, dst);
         return;
     }
 
@@ -2519,6 +2579,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
     if (ggml_cuda_q6_k_planes(src0)) {
         ggml_cuda_mul_mat_q6_k_planes(ctx, src0, src1, dst);
+        return;
+    }
+    if (ggml_cuda_any_tiles(src0)) {
+        ggml_cuda_mul_mat_any_tiles_dispatch(ctx, src0, src1, dst);
         return;
     }
 
@@ -3064,7 +3128,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
-    if (ggml_cuda_q8_0_planes_set(tensor, data, offset, size, cuda_ctx->stream()) || ggml_cuda_q6_k_planes_set(tensor, data, offset, size, cuda_ctx->stream())) {
+    if (ggml_cuda_q8_0_planes_set(tensor, data, offset, size, cuda_ctx->stream()) ||
+            ggml_cuda_q6_k_planes_set(tensor, data, offset, size, cuda_ctx->stream()) ||
+            ggml_cuda_any_tiles_set(tensor, data, offset, size, cuda_ctx->stream())) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3080,7 +3146,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
-    if (ggml_cuda_q8_0_planes_get(tensor, data, offset, size, cuda_ctx->stream()) || ggml_cuda_q6_k_planes_get(tensor, data, offset, size, cuda_ctx->stream())) {
+    if (ggml_cuda_q8_0_planes_get(tensor, data, offset, size, cuda_ctx->stream()) ||
+            ggml_cuda_q6_k_planes_get(tensor, data, offset, size, cuda_ctx->stream()) ||
+            ggml_cuda_any_tiles_get(tensor, data, offset, size, cuda_ctx->stream())) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -3093,7 +3161,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor)) {
+    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor) || ggml_cuda_any_tiles(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_cuda_set_tensor_async(backend, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -3110,7 +3178,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor)) {
+    if (ggml_cuda_q8_0_planes(tensor) || ggml_cuda_q6_k_planes(tensor) || ggml_cuda_any_tiles(tensor)) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_cuda_get_tensor_async(backend, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -3130,7 +3198,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst) ||
             ggml_cuda_q8_0_planes(src) || ggml_cuda_q8_0_planes(dst) ||
-            ggml_cuda_q6_k_planes(src) || ggml_cuda_q6_k_planes(dst)) {
+            ggml_cuda_q6_k_planes(src) || ggml_cuda_q6_k_planes(dst) ||
+            ggml_cuda_any_tiles(src) || ggml_cuda_any_tiles(dst)) {
         return false;
     }
 
@@ -5310,7 +5379,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1]) &&
             !ggml_cuda_q8_0_planes(cgraph->nodes[i + 5]->src[0]->src[0]) && !ggml_cuda_q8_0_planes(cgraph->nodes[i + 5]->src[1]->src[0]) &&
-            !ggml_cuda_q6_k_planes(cgraph->nodes[i + 5]->src[0]->src[0]) && !ggml_cuda_q6_k_planes(cgraph->nodes[i + 5]->src[1]->src[0])) {
+            !ggml_cuda_q6_k_planes(cgraph->nodes[i + 5]->src[0]->src[0]) && !ggml_cuda_q6_k_planes(cgraph->nodes[i + 5]->src[1]->src[0]) &&
+            !ggml_cuda_any_tiles(cgraph->nodes[i + 5]->src[0]->src[0]) && !ggml_cuda_any_tiles(cgraph->nodes[i + 5]->src[1]->src[0])) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
             ggml_tensor * routed = cgraph->nodes[i + 2];
@@ -5879,6 +5949,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_bias = gate_bias_tensor;
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                fusion_data.prec_src1 = ggml_prec_get_src(up_n, 1);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
@@ -5913,11 +5984,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true) && !ggml_cuda_q6_k_planes(gate->src[0])) {
+            if ((ggml_cuda_should_fuse_mul_mat_vec_q(up, true) && !ggml_cuda_q6_k_planes(gate->src[0])) ||
+                    (up->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
+                     ggml_prec_get_src(up, 1) == ggml_prec_get_src(gate, 1) &&
+                     ggml_prec_get_src(up, 1) != GGML_PREC_F32 && ggml_prec_get_src(up, 1) != GGML_PREC_BF16 &&
+                     ggml_cuda_any_tiles_can_fuse_gate(src0, gate->src[0], glu->ne[1]) &&
+                     (glu->ne[1] <= MMVQ_MAX_BATCH_SIZE || (src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1))))) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                fusion_data.prec_src1 = ggml_prec_get_src(up, 1);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
@@ -6075,7 +6152,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
-        fusion_data.x_bias = bias_tensor;
+        fusion_data.x_bias    = bias_tensor;
+        fusion_data.prec_src1 = ggml_prec_get_src(mm_node, 1);
 
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
             ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
@@ -6445,16 +6523,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_GET_ROWS && node->src[0] &&
-                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]))) {
+                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]) || ggml_cuda_any_tiles(node->src[0]))) {
             ggml_backend_buffer_t src_buf = ggml_cuda_tensor_buffer(node->src[0]);
             if (src_buf && ggml_backend_buft_is_cuda(src_buf->buft)) {
                 ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) src_buf->buft->context;
                 if (buft_ctx->device == cuda_ctx->device) {
                     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
                     ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
-                    if (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0])) {
+                    if (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]) || ggml_cuda_any_tiles(node->src[0])) {
                         if (!ggml_cuda_planes_unrepack(node->src[0], cuda_ctx->device, cuda_ctx->stream()) &&
-                                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]))) {
+                                (ggml_cuda_q8_0_planes(node->src[0]) || ggml_cuda_q6_k_planes(node->src[0]) || ggml_cuda_any_tiles(node->src[0]))) {
                             return GGML_STATUS_ALLOC_FAILED;
                         }
                     }
@@ -7365,7 +7443,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         // Only MUL_MAT and MUL_MAT_ID read packed weights directly; graph_compute unrepacks GPU GET_ROWS weights.
         if (op->src[i] && !(i == 0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID)) &&
                 !ggml_op_is_empty(op->op) &&
-                (ggml_cuda_q8_0_planes(op->src[i]) || ggml_cuda_q6_k_planes(op->src[i]))) {
+                (ggml_cuda_q8_0_planes(op->src[i]) || ggml_cuda_q6_k_planes(op->src[i]) || ggml_cuda_any_tiles(op->src[i]))) {
             if (i == 0 && op->op == GGML_OP_GET_ROWS && src_buf && ggml_backend_buft_is_cuda(src_buf->buft)) {
                 continue;
             }

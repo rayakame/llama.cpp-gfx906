@@ -63,6 +63,7 @@ void ggml_cuda_planes_written(const ggml_tensor * tensor, int device, cudaStream
 bool ggml_cuda_planes_unrepack(const ggml_tensor * tensor, int device, cudaStream_t stream);
 // Changes when memory goes into or out of planes; a graph captured before reads it with the wrong kernels.
 uint64_t ggml_cuda_planes_epoch();
+void ggml_cuda_planes_bump_epoch();
 // The q8_1 copy of src1 that an earlier MUL_MAT of the graph left, if src1 did not change since; nullptr otherwise.
 // layout: 0 for quantize_q8_1, 1 + mmq_q8_1_ds_layout for quantize_mmq_q8_1. size: bytes of quantized data.
 char * ggml_cuda_q8_1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t size, size_t size_alloc);
