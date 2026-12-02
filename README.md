@@ -4,7 +4,7 @@
 
 This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) for one card and one model: the MI50 32 GB (gfx906, the chip of the MI60, Radeon VII and Radeon Pro VII as well) and Qwen3.8 27B with its built-in MTP draft head. Every change here was written for that pair and measured on the card, and nothing lands that makes a quantization or a workload slower.
 
-Against upstream's newest release, v1.0.0, on the same card at the same 205 W, v0.7.1 writes faster on all six files tested: +50 % to +102 % with one user and +85 % to +122 % with four users at once. It is ahead of [mx-llama.cpp](https://github.com/mxxm-t/mx-llama.cpp) on every file and in every test as well, from +17 % with one user on Q8_0 up; the prefill of long Q8_0 prompts, the one place mx-llama.cpp led in v0.7.0, is now 1 to 2 % ahead.
+Against upstream's newest release, v1.1.0, on the same card at the same 178 W, v0.8.0 writes faster on all six files tested: +98 % to +202 % with one user and +102 % to +156 % with four users at once. It is ahead of [mx-llama.cpp](https://github.com/mxxm-t/mx-llama.cpp) on every file and in every test as well, from +59 % with one user on Q8_0 up; the narrowest lead is the prefill of long Q8_0 prompts, 7 to 8 %.
 
 ## Contents
 
@@ -17,20 +17,20 @@ Against upstream's newest release, v1.0.0, on the same card at the same 205 W, v
 
 ## Results
 
-Every release is measured against upstream's newest release and against [mx-llama.cpp](https://github.com/mxxm-t/mx-llama.cpp), a llama.cpp fork tuned for gfx906, all three built from the same Dockerfile with the same ROCm and flags, on the same card in one session. The order is A B C C B A per file, every run starts from a 50 °C chip, and the card's power cap is held at 205 W with its fans at full speed for the whole run (from v0.7.1 also its memory clock at 1180 MHz), so that only the source differs.
+Every release is measured against upstream's newest release and against [mx-llama.cpp](https://github.com/mxxm-t/mx-llama.cpp), a llama.cpp fork tuned for gfx906, all three built from the same Dockerfile with the same ROCm and flags, on the same card in one session. The order is A B C C B A per file, every run starts from a 50 °C chip, and the card's power cap is held at 178 W (205 W up to v0.7.1) with its fans at full speed for the whole run and its memory clock at 1180 MHz (from v0.7.1), so that only the source differs.
 
-v0.7.1 against upstream v1.0.0 and mx-llama.cpp at commit 557a6068f, tokens/s, the best of each group in bold:
+v0.8.0 against upstream v1.1.0 and mx-llama.cpp at commit 557a6068f, tokens/s, the best of each group in bold:
 
 | File | 1 user: fork | upstream | mx | 4 users: fork | upstream | mx |
 | --- | --- | --- | --- | --- | --- | --- |
-| Q4_1 | **77.6** | 38.5 | 37.8 | **119.9** | 57.8 | 46.3 |
-| Q4_K_M | **55.0** | 36.0 | 43.9 | **105.3** | 50.2 | 15.7 |
-| Q8_0 | **50.3** | 33.6 | 42.9 | **91.4** | 49.5 | 56.5 |
-| UD-IQ3_XXS | **45.5** | 26.9 | 26.9 | **80.5** | 36.9 | 43.3 |
-| UD-Q4_K_XL | **58.9** | 36.0 | 39.7 | **100.7** | 45.3 | 17.2 |
-| UD-Q6_K | **57.0** | 36.3 | 41.8 | **104.2** | 50.2 | 24.0 |
+| Q4_1 | **93.3** | 39.0 | 37.7 | **144.9** | 59.8 | 46.6 |
+| Q4_K_M | **86.4** | 35.2 | 43.4 | **131.0** | 57.1 | 15.7 |
+| Q8_0 | **67.0** | 33.9 | 42.2 | **136.7** | 57.9 | 55.3 |
+| UD-IQ3_XXS | **80.4** | 26.6 | 26.2 | **117.3** | 45.8 | 42.6 |
+| UD-Q4_K_XL | **78.6** | 35.0 | 38.8 | **127.3** | 58.7 | 17.1 |
+| UD-Q6_K | **70.9** | 35.8 | 40.8 | **120.3** | 59.6 | 23.6 |
 
-One user is the speed of a single chat: three prompts (a short answer, prose and code), each the median of both passes, and the mean of the three; four users is the total of four requests at once. Both with MTP (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.3`), 32k context, four slots. The full tables, with `llama-bench` prefill and the verify-pass shapes for every file, are in [docs/benchmarks/v0.7.1.md](docs/benchmarks/v0.7.1.md); earlier releases are in [docs/benchmarks](docs/benchmarks/).
+One user is the speed of a single chat: three prompts (a short answer, prose and code), each the median of both passes, and the mean of the three; four users is the total of four requests at once. Both with MTP (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.3`), 32k context, four slots. The full tables, with `llama-bench` prefill and the verify-pass shapes for every file, are in [docs/benchmarks/v0.8.0.md](docs/benchmarks/v0.8.0.md); earlier releases are in [docs/benchmarks](docs/benchmarks/).
 
 ## Quick start
 
@@ -38,7 +38,7 @@ The image `ghcr.io/rayakame/llama.cpp-gfx906` runs `llama-server` and needs only
 
 ```sh
 docker run -d --device /dev/kfd --device /dev/dri -v /path/to/models:/models -p 8080:8080 \
-  ghcr.io/rayakame/llama.cpp-gfx906:b12230-v0.7.1 \
+  ghcr.io/rayakame/llama.cpp-gfx906:b12230-v0.8.0 \
   -m /models/Qwen3.8-27B-Q4_1.gguf -ngl 99 -fa on -lm dio \
   -c 131072 -np 4 --kv-unified -b 2048 -ub 2048 \
   --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.3 \
@@ -58,7 +58,7 @@ The same with Docker Compose:
 ```yaml
 services:
   llama:
-    image: ghcr.io/rayakame/llama.cpp-gfx906:b12230-v0.7.1
+    image: ghcr.io/rayakame/llama.cpp-gfx906:b12230-v0.8.0
     command: [-m, /models/Qwen3.8-27B-Q4_1.gguf, -ngl, "99", -fa, "on", -lm, dio, -c, "131072", -np, "4",
               --kv-unified, -b, "2048", -ub, "2048", --spec-type, draft-mtp, --spec-draft-n-max, "3",
               --spec-draft-p-min, "0.3", --jinja, --host, 0.0.0.0, --port, "8080"]
@@ -69,7 +69,7 @@ services:
 
 ## Quantizations
 
-A GGUF file mixes weight types, and the speed of each type is its own kernel work. What the fork has for each type today:
+A GGUF file mixes weight types, and the speed of each type is its own kernel work. From v0.8.0 every type below except IQ4_NL is repacked at load into 64-row tiles: a mat-vec for 1 to 16 columns, a split-K GEMM up to 96 columns (112 for Q8_0) and a 64 x 128 GEMM above, with gate, up and GLU fused. The kernels in the table are the fallback when the tiles are turned off or a weight does not fit them:
 
 | Weight type | Carries most of | Work in this fork |
 | --- | --- | --- |
